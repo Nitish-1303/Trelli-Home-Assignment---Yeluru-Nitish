@@ -1,20 +1,24 @@
 import asyncio
 from datetime import timedelta
+
 from temporalio import workflow
 from temporalio.common import RetryPolicy
+from temporalio.exceptions import ChildWorkflowError
 
 with workflow.unsafe.imports_passed_through():
     from app.activities.order import (
-        receive_order_activity,
-        validate_order_activity,
-        update_address_activity,
         charge_payment_activity,
-        update_order_state_activity,
+        receive_order_activity,
         record_event_activity,
+        update_address_activity,
+        update_order_state_activity,
+        validate_order_activity,
     )
-    from app.models import OrderState, EventType
+    from app.models import EventType, OrderState
+    from app.workflows.shipping import ShippingWorkflow
 
 ACTIVITY_TIMEOUT = timedelta(seconds=2)
+REVIEW_TIMEOUT = timedelta(seconds=10)
 RETRY = RetryPolicy(
     maximum_attempts=3,
     initial_interval=timedelta(milliseconds=200),
@@ -22,42 +26,65 @@ RETRY = RetryPolicy(
     maximum_interval=timedelta(seconds=1),
 )
 
+
 @workflow.defn
 class OrderWorkflow:
     def __init__(self) -> None:
         self._approved = False
         self._cancelled = False
         self._cancel_reason = ""
-        self._new_address: dict = None
+        self._new_address: dict | None = None
         self._dispatch_failed = False
         self._dispatch_failed_reason = ""
-
-    # ── Signals ──────────────────────────────────────────────────────────────
+        self._shipping_attempts = 0
+        self._recent_errors: list[str] = []
 
     @workflow.signal
     def approve_order(self) -> None:
         self._approved = True
+        workflow.logger.info("Order approved via signal")
 
     @workflow.signal
     def cancel_order(self) -> None:
         self._cancelled = True
         self._cancel_reason = "Customer cancelled order"
+        workflow.logger.info("Order cancelled via signal")
 
     @workflow.signal
     def update_address(self, address: str) -> None:
         self._new_address = {"address": address}
+        workflow.logger.info(f"Address update signal received: {address}")
 
     @workflow.signal
     def dispatch_failed(self, reason: str) -> None:
         self._dispatch_failed = True
         self._dispatch_failed_reason = reason
+        self._recent_errors.append(reason)
+        workflow.logger.warning(f"Dispatch failed signal received: {reason}")
 
-    # ── Main Run ─────────────────────────────────────────────────────────────
+    @workflow.query
+    def get_status(self) -> dict:
+        step = "completed"
+        if not self._approved and not self._cancelled:
+            step = "manual_review"
+        elif self._approved and self._shipping_attempts == 0:
+            step = "payment_or_shipping_pending"
+        elif self._shipping_attempts > 0 and not self._dispatch_failed:
+            step = "shipping"
+        elif self._dispatch_failed:
+            step = "shipping_retry"
+        if self._cancelled:
+            step = "cancelled"
+        return {
+            "current_step": step,
+            "shipping_attempts": self._shipping_attempts,
+            "approved": self._approved,
+            "cancelled": self._cancelled,
+            "recent_errors": self._recent_errors[-5:],
+        }
 
     @workflow.run
     async def run(self, order_id: str, items_json: dict, address_json: dict = None) -> str:
-
-        # ── Step 1: ReceiveOrder ─────────────────────────────────────────────
         order = await workflow.execute_activity(
             receive_order_activity,
             args=[order_id, items_json, address_json],
@@ -65,18 +92,15 @@ class OrderWorkflow:
             retry_policy=RETRY,
         )
 
-        # ── Step 2: ValidateOrder ────────────────────────────────────────────
         is_valid = await workflow.execute_activity(
             validate_order_activity,
             args=[order],
             start_to_close_timeout=ACTIVITY_TIMEOUT,
             retry_policy=RETRY,
         )
-
         if not is_valid:
             return OrderState.FAILED.value
 
-        # ── Step 3: ManualReview — wait up to 5s for human approval ─────────
         await workflow.execute_activity(
             update_order_state_activity,
             args=[order_id, OrderState.AWAITING_APPROVAL.value],
@@ -88,17 +112,15 @@ class OrderWorkflow:
             start_to_close_timeout=timedelta(seconds=5),
         )
 
-        # Wait for approve / cancel / address-update; auto-cancel after 5s
         try:
             await workflow.wait_condition(
                 lambda: self._approved or self._cancelled,
-                timeout=timedelta(seconds=5),
+                timeout=REVIEW_TIMEOUT,
             )
         except asyncio.TimeoutError:
             self._cancelled = True
             self._cancel_reason = "Approval timed out"
 
-        # Handle any pending address update before deciding
         if self._new_address:
             await workflow.execute_activity(
                 update_address_activity,
@@ -120,7 +142,6 @@ class OrderWorkflow:
             )
             return OrderState.CANCELLED.value
 
-        # ── Step 4: ChargePayment ────────────────────────────────────────────
         payment_id = f"pay-{order_id}"
         await workflow.execute_activity(
             charge_payment_activity,
@@ -129,49 +150,36 @@ class OrderWorkflow:
             retry_policy=RETRY,
         )
 
-        # ── Step 5: ShippingWorkflow (child, own task queue) ─────────────────
-        shipping_attempts = 0
         shipping_done = False
-
         while not shipping_done and not self._cancelled:
-            shipping_attempts += 1
+            self._shipping_attempts += 1
             self._dispatch_failed = False
 
-            child_done = False
-
-            async def _run_child():
-                nonlocal child_done
-                try:
-                    await workflow.execute_child_workflow(
-                        "ShippingWorkflow",
-                        args=[order],
-                        id=f"ship-{order_id}-{shipping_attempts}",
-                        task_queue="shipping-tq",
-                    )
-                    child_done = True
-                except Exception as e:
-                    workflow.logger.warning(f"Child shipping workflow failed: {e}")
-
-            asyncio.create_task(_run_child())
-
-            # Wait for child to finish, a dispatch_failed signal, or cancel
-            await workflow.wait_condition(
-                lambda: child_done or self._dispatch_failed or self._cancelled
-            )
-
-            if self._cancelled:
-                break
-
-            if self._dispatch_failed:
-                await workflow.execute_activity(
-                    record_event_activity,
-                    args=[order_id, EventType.DISPATCH_FAILED.value, {"reason": self._dispatch_failed_reason}],
-                    start_to_close_timeout=timedelta(seconds=5),
+            try:
+                await workflow.execute_child_workflow(
+                    ShippingWorkflow.run,
+                    args=[order],
+                    id=f"ship-{order_id}-{self._shipping_attempts}",
+                    task_queue="shipping-tq",
                 )
-                continue  # Retry shipping with new child
-
-            if child_done:
                 shipping_done = True
+            except ChildWorkflowError as exc:
+                self._recent_errors.append(str(exc))
+                if self._dispatch_failed:
+                    await workflow.execute_activity(
+                        record_event_activity,
+                        args=[
+                            order_id,
+                            EventType.DISPATCH_FAILED.value,
+                            {"reason": self._dispatch_failed_reason},
+                        ],
+                        start_to_close_timeout=timedelta(seconds=5),
+                    )
+                    workflow.logger.info(
+                        f"Retrying shipping attempt {self._shipping_attempts + 1} after dispatch failure"
+                    )
+                    continue
+                raise
 
         if self._cancelled:
             await workflow.execute_activity(

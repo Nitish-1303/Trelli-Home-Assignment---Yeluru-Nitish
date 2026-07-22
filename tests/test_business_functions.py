@@ -6,10 +6,6 @@ from app import db
 # ── Fixtures ──────────────────────────────────────────────────────────────────
 
 @pytest.fixture(autouse=True)
-def disable_flakiness(monkeypatch):
-    monkeypatch.setenv("SIMULATE_FLAKINESS", "false")
-
-@pytest.fixture(autouse=True)
 def mock_db(monkeypatch):
     monkeypatch.setattr(db, "execute", AsyncMock(return_value="OK"))
     monkeypatch.setattr(db, "fetchrow", AsyncMock(return_value=None))

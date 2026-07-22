@@ -92,8 +92,7 @@ async def dispatch_failed(order_id: str, payload: DispatchFailedPayload):
     except Exception as e:
         raise HTTPException(status_code=404, detail=str(e))
 
-@app.get("/orders/{order_id}", summary="Inspect live order state")
-async def get_order(order_id: str):
+async def _build_order_status(order_id: str) -> dict:
     order = await fetchrow(
         "SELECT id, state, address_json, items_json, created_at, updated_at FROM orders WHERE id = $1",
         order_id,
@@ -108,13 +107,19 @@ async def get_order(order_id: str):
         "SELECT id, type, payload_json, ts FROM events WHERE order_id = $1 ORDER BY ts ASC", order_id
     )
 
-    # Live Temporal status
     client = await get_temporal_client()
+    workflow_status = "COMPLETED_OR_TERMINATED"
+    live_state = {}
     try:
-        desc = await client.get_workflow_handle(order_id).describe()
+        handle = client.get_workflow_handle(order_id)
+        desc = await handle.describe()
         workflow_status = desc.status.name
+        try:
+            live_state = await handle.query(OrderWorkflow.get_status)
+        except Exception:
+            live_state = {}
     except Exception:
-        workflow_status = "COMPLETED_OR_TERMINATED"
+        pass
 
     order_dict = dict(order)
     for key in ("address_json", "items_json"):
@@ -130,4 +135,15 @@ async def get_order(order_id: str):
             for e in events
         ],
         "temporal_status": workflow_status,
+        "live_state": live_state,
     }
+
+
+@app.get("/orders/{order_id}", summary="Inspect live order state")
+async def get_order(order_id: str):
+    return await _build_order_status(order_id)
+
+
+@app.get("/orders/{order_id}/status", summary="Inspect live order state (alias)")
+async def get_order_status(order_id: str):
+    return await _build_order_status(order_id)

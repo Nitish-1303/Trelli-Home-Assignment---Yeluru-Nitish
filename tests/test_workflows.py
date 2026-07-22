@@ -24,10 +24,6 @@ from app.models import OrderState
 # ── Fixtures ──────────────────────────────────────────────────────────────────
 
 @pytest.fixture(autouse=True)
-def disable_flakiness(monkeypatch):
-    monkeypatch.setenv("SIMULATE_FLAKINESS", "false")
-
-@pytest.fixture(autouse=True)
 def mock_db(monkeypatch):
     monkeypatch.setattr(db, "execute", AsyncMock(return_value="OK"))
     monkeypatch.setattr(db, "fetchrow", AsyncMock(return_value=None))
@@ -73,7 +69,6 @@ async def test_order_workflow_cancel():
                     id="ord-cancel",
                     task_queue="order-tq",
                 )
-                await asyncio.sleep(0.1)
                 await handle.signal(OrderWorkflow.cancel_order)
                 result = await handle.result()
                 assert result == OrderState.CANCELLED.value
@@ -89,14 +84,13 @@ async def test_order_workflow_approval():
                     id="ord-approve",
                     task_queue="order-tq",
                 )
-                await asyncio.sleep(0.1)
                 await handle.signal(OrderWorkflow.approve_order)
                 result = await handle.result()
                 assert result == OrderState.SHIPPED.value
 
 @pytest.mark.asyncio
 async def test_order_workflow_timeout_cancels():
-    """Workflow auto-cancels when no approval arrives within 5 seconds."""
+    """Workflow auto-cancels when no approval arrives within 10 seconds."""
     async with await WorkflowEnvironment.start_time_skipping() as env:
         async with _order_worker(env.client):
             async with _shipping_worker(env.client):

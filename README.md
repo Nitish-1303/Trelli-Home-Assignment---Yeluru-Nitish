@@ -39,109 +39,199 @@ A fault-tolerant order processing and shipping orchestration system built with *
                          └─────────────┘
 ```
 
-The application is structured into clearly separated layers:
-*   **`app/business/functions.py`**: Business logic stubs with simulated flaky calls.
-*   **`app/activities/`**: Database persistence, event log registration, and wrappers around business logic.
-*   **`app/workflows/`**: Deterministic orchestration. All database calls and flaky external operations are strictly handled by activities to preserve determinism.
-*   **`app/workers/`**: Separate workers running on different queues (`order-tq` and `shipping-tq`).
-*   **`app/api/main.py`**: A FastAPI control dashboard that starts/signals workflows and returns unified tracking details from the database.
+### Workflow lifecycle
+
+1. **OrderWorkflow** (parent, `order-tq`): `ReceiveOrder` → `ValidateOrder` → `ManualReview` (10s timer + `approve_order` signal) → `ChargePayment` → child **ShippingWorkflow**
+2. **ShippingWorkflow** (child, `shipping-tq`): `PreparePackage` → `DispatchCarrier` → `OrderShipped`
+3. Entire parent workflow completes within **15 seconds** (`execution_timeout=15s` on start)
+
+### Signals
+
+| Signal | Handler | Purpose |
+|--------|---------|---------|
+| `approve_order` | Parent | Proceed past manual review |
+| `cancel_order` | Parent | Cancel before shipment completes |
+| `update_address` | Parent | Update shipping address before dispatch |
+| `dispatch_failed` | Parent | Retry shipping (from child on carrier failure, or via API for testing) |
+
+## Project layout
+
+```
+├── app/
+│   ├── api/main.py           # FastAPI control plane
+│   ├── activities/           # Thin Temporal activity wrappers
+│   ├── business/functions.py # Domain stubs + flaky_call()
+│   ├── db.py                 # PostgreSQL pool
+│   ├── workflows/            # OrderWorkflow + ShippingWorkflow
+│   └── workers/              # order-tq and shipping-tq workers
+├── migrations/001_initial.sql
+├── scripts/                  # Helper launch scripts
+├── tests/
+├── docker-compose.yml
+└── requirements.txt
+```
 
 ---
 
 ## Getting Started
 
 ### Prerequisites
-*   Docker & Docker Compose
-*   Python 3.10+
 
-### Setup
+- Docker & Docker Compose
+- Python 3.10+
 
-1.  **Clone / Set up the workspace**:
-    ```bash
-    cd trellis-order-workflow
-    ```
+### 1. Start Temporal + PostgreSQL
 
-2.  **Start PostgreSQL & Temporal via Docker Compose**:
-    ```bash
-    docker compose up -d
-    ```
-    This initializes the database schema automatically from `migrations/001_initial.sql`.
+```bash
+docker compose up -d
+```
 
-3.  **Set up Python Virtual Environment**:
-    ```bash
-    python -m venv .venv
-    # Windows:
-    .venv\Scripts\activate
-    # macOS/Linux:
-    source .venv/bin/activate
-    ```
+This starts:
 
-4.  **Install dependencies**:
-    ```bash
-    pip install -r requirements.txt
-    ```
+- **PostgreSQL** on `localhost:5432` (auto-runs `migrations/001_initial.sql`)
+- **Temporal** (`temporalio/auto-setup`) on `localhost:7233` (UI on `8233`)
+
+### 2. Python environment
+
+```bash
+python -m venv .venv
+# Windows
+.venv\Scripts\activate
+# macOS/Linux
+source .venv/bin/activate
+
+pip install -r requirements.txt
+```
+
+Copy `.env.example` to `.env` if you need custom connection strings.
+
+### 3. Run workers and API
+
+Open three terminals:
+
+```bash
+# Terminal 1 — order worker
+python -m app.workers.order_worker
+
+# Terminal 2 — shipping worker
+python -m app.workers.shipping_worker
+
+# Terminal 3 — API
+uvicorn app.api.main:app --reload
+```
+
+Or on Windows PowerShell:
+
+```powershell
+.\scripts\start-all.ps1
+```
+
+API docs: `http://127.0.0.1:8000/docs`
 
 ---
 
-## Running the Application
+## API usage
 
-For a fully working demo, start the following three services concurrently:
+### Start an order
 
-1.  **Start the Order Worker**:
-    ```bash
-    .venv\Scripts\python -m app.workers.order_worker
-    ```
-
-2.  **Start the Shipping Worker**:
-    ```bash
-    .venv\Scripts\python -m app.workers.shipping_worker
-    ```
-
-3.  **Start the FastAPI API Server**:
-    ```bash
-    .venv\Scripts\uvicorn app.api.main:app --reload
-    ```
-    API will be active at `http://127.0.0.1:8000`. You can visit `http://127.0.0.1:8000/docs` to access the interactive Swagger UI.
-
----
-
-## Verifying the Workflow & Failures
-
-### 1. Trigger an Order
 ```bash
 curl -X POST http://127.0.0.1:8000/orders \
   -H "Content-Type: application/json" \
-  -d '{"id": "ord-001", "items_json": {"laptop": 1, "mouse": 2}, "address_json": {"address": "123 Main St"}}'
+  -d '{"id": "ord-001", "items_json": {"laptop": 1}, "address_json": {"address": "123 Main St"}}'
 ```
 
-### 2. Monitor State
-Query the status (this merges database state, payment tables, event logs, and Temporal workflow status):
-```bash
-curl http://127.0.0.1:8000/orders/ord-001
-```
+### Approve (required within 10 seconds)
 
-### 3. Signal Manual Approval
-To proceed from `AWAITING_APPROVAL`, send an approve signal within **5 seconds** (or the workflow will automatically cancel the order):
 ```bash
 curl -X POST http://127.0.0.1:8000/orders/ord-001/approve
 ```
 
-Alternatively, you can test address updates or cancellations during approval:
-*   **Update Address**: `curl -X POST http://127.0.0.1:8000/orders/ord-001/address -H "Content-Type: application/json" -d '{"address": "456 Oak Rd"}'`
-*   **Cancel**: `curl -X POST http://127.0.0.1:8000/orders/ord-001/cancel`
+### Update address (during manual review)
 
-### 4. Simulating Flaky Dispatch Failures
-If shipping dispatch fails (which can be triggered via a signal for testing):
+```bash
+curl -X POST http://127.0.0.1:8000/orders/ord-001/address \
+  -H "Content-Type: application/json" \
+  -d '{"address": "456 Oak Rd"}'
+```
+
+### Cancel
+
+```bash
+curl -X POST http://127.0.0.1:8000/orders/ord-001/cancel
+```
+
+### Inspect state
+
+```bash
+curl http://127.0.0.1:8000/orders/ord-001/status
+```
+
+Returns DB state, payment records, event log, Temporal status, and live workflow query (`current_step`, retries, recent errors).
+
+### Simulate dispatch failure (manual retry test)
+
 ```bash
 curl -X POST http://127.0.0.1:8000/orders/ord-001/dispatch-failed \
   -H "Content-Type: application/json" \
   -d '{"reason": "Carrier connection failed"}'
 ```
-This forces the workflow to execute a retry cycle, creating a new child ShippingWorkflow run with an incremented shipping ID (`ship-ord-001-2`), demonstrating fault recovery.
+
+In production flow, **ShippingWorkflow** signals the parent automatically when `DispatchCarrier` exhausts retries.
 
 ---
 
-## Fault Tolerance & Idempotency Design
+## Database schema rationale
 
-*   **Tight Activity Timeouts**: Flaky business functions call `flaky_call()`, which can hang for 300 seconds. Activities are configured with `start_to_close_timeout=timedelta(seconds=2)` and a strict `RetryPolicy` (max 3 attempts). This forces Temporal to quickly timeout and retry/recover instead of blocking the workflow.
-*   **Strict Activity Idempotency**: Before executing external flaky logic, activities check the PostgreSQL tables (`payments` or `events`). If a transaction with that ID is already recorded as successful/completed, the activity immediately returns the cached database record. This prevents duplicate credit card charges and double shipping dispatches in the event of worker crashes or retry loops.
+| Table | Purpose |
+|-------|---------|
+| `orders` | Canonical order record and current lifecycle state |
+| `payments` | Idempotent payment ledger keyed by `payment_id` (`ON CONFLICT` upsert) |
+| `events` | Append-only audit trail for retries, cancellations, and state transitions |
+
+**Why separate tables?**
+
+- **orders** holds the latest snapshot for fast status queries.
+- **payments** enforces idempotency — retried `ChargePayment` activities check `payment_id` before calling flaky external logic, preventing double charges.
+- **events** provides a complete history independent of Temporal replay, useful for debugging flaky retries and manual review timeouts.
+
+Indexes on `events(order_id)` and `orders(state)` support status lookups from the API.
+
+---
+
+## Fault tolerance design
+
+- **Activity timeouts**: `start_to_close_timeout=2s` — `flaky_call()` may sleep 300s; Temporal times out and retries.
+- **Retry policy**: max 3 attempts, exponential backoff (200ms → 1s cap).
+- **Payment idempotency**: `INSERT ... ON CONFLICT (payment_id) DO UPDATE` in `payment_charged()`.
+- **Shipping retry**: child signals parent `dispatch_failed(reason)`; parent starts a new child with incremented ID (`ship-{order_id}-{n}`).
+- **Structured logging**: JSON logs for state transitions, retries, and idempotency hits.
+
+---
+
+## Running tests
+
+Tests use Temporal's time-skipping test environment and mock the database layer.
+
+```bash
+pip install -r requirements.txt
+pytest -v
+```
+
+Test coverage:
+
+- Business function stubs (validation, idempotent payment, shipping stubs)
+- Workflow integration: cancel, approve-to-ship, approval timeout auto-cancel
+
+Flakiness is disabled in tests by patching `flaky_call()` to a no-op.
+
+---
+
+## Docker (optional app container)
+
+```bash
+docker compose up -d
+docker build -t trellis-api .
+docker run --network host trellis-api
+```
+
+Workers must still run locally (or as separate containers) on `order-tq` and `shipping-tq`.
