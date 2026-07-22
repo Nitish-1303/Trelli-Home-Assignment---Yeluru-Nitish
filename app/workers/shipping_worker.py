@@ -7,38 +7,28 @@ from app.db import get_pool, close_pool
 from app.workflows.shipping import ShippingWorkflow
 from app.activities.shipping import (
     prepare_package_activity,
-    dispatch_shipping_activity
+    dispatch_carrier_activity,
+    order_shipped_activity,
 )
 
 async def main():
-    # Pre-initialize DB connection pool
     await get_pool()
-    
-    # Connect client
-    logger.info(f"Connecting to Temporal at {settings.TEMPORAL_HOST}...")
-    try:
-        client = await Client.connect(settings.TEMPORAL_HOST)
-    except Exception as e:
-        logger.error(f"Failed to connect to Temporal: {e}")
-        await close_pool()
-        return
-    
-    # Setup worker
+    client = await Client.connect(settings.TEMPORAL_HOST)
     worker = Worker(
         client,
         task_queue="shipping-tq",
         workflows=[ShippingWorkflow],
         activities=[
             prepare_package_activity,
-            dispatch_shipping_activity
+            dispatch_carrier_activity,
+            order_shipped_activity,
         ],
     )
-    
-    logger.info("Shipping Worker successfully started on queue 'shipping-tq'.")
+    logger.info("Shipping Worker started on 'shipping-tq'")
     try:
         await worker.run()
     except asyncio.CancelledError:
-        logger.info("Shipping Worker cancellation requested.")
+        pass
     finally:
         await close_pool()
 
@@ -46,4 +36,4 @@ if __name__ == "__main__":
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        logger.info("Shutdown via keyboard interrupt.")
+        pass

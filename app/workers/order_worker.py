@@ -6,45 +6,35 @@ from app.logging_config import logger
 from app.db import get_pool, close_pool
 from app.workflows.order import OrderWorkflow
 from app.activities.order import (
+    receive_order_activity,
     validate_order_activity,
     update_address_activity,
     charge_payment_activity,
+    update_order_state_activity,
     record_event_activity,
-    update_order_state_activity
 )
 
 async def main():
-    # Pre-initialize DB connection pool
     await get_pool()
-    
-    # Connect client
-    logger.info(f"Connecting to Temporal at {settings.TEMPORAL_HOST}...")
-    try:
-        client = await Client.connect(settings.TEMPORAL_HOST)
-    except Exception as e:
-        logger.error(f"Failed to connect to Temporal: {e}")
-        await close_pool()
-        return
-    
-    # Setup worker
+    client = await Client.connect(settings.TEMPORAL_HOST)
     worker = Worker(
         client,
         task_queue="order-tq",
         workflows=[OrderWorkflow],
         activities=[
+            receive_order_activity,
             validate_order_activity,
             update_address_activity,
             charge_payment_activity,
+            update_order_state_activity,
             record_event_activity,
-            update_order_state_activity
         ],
     )
-    
-    logger.info("Order Worker successfully started on queue 'order-tq'.")
+    logger.info("Order Worker started on 'order-tq'")
     try:
         await worker.run()
     except asyncio.CancelledError:
-        logger.info("Order Worker cancellation requested.")
+        pass
     finally:
         await close_pool()
 
@@ -52,4 +42,4 @@ if __name__ == "__main__":
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        logger.info("Shutdown via keyboard interrupt.")
+        pass
