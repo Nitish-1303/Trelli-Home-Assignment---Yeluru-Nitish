@@ -1,0 +1,31 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: trellis-postgres
+    environment:
+      POSTGRES_USER: trellis
+      POSTGRES_PASSWORD: trellis
+      POSTGRES_DB: trellis
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./migrations:/docker-entrypoint-initdb.d
+
+  temporal:
+    image: temporalio/auto-setup:latest
+    container_name: trellis-temporal
+    depends_on:
+      - postgres
+    environment:
+      DB: postgresql
+      DB_PORT: 5432
+      POSTGRES_USER: trellis
+      POSTGRES_PWD: trellis
+      POSTGRES_SEEDS: postgres
+    ports:
+      - "7233:7233"
+      - "8233:8233"
+
+volumes:
+  postgres_data:
